@@ -40,6 +40,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "composer/composer.h"
+#include "composer/table.h"
 #include "converter/attribute.h"
 #include "converter/candidate.h"
 #include "converter/segments.h"
@@ -280,6 +281,33 @@ TEST_F(UnicodeRewriterTest, MultipleSegment) {
     std::optional<RewriterInterface::ResizeSegmentsRequest> resize_request =
         rewriter.CheckResizeSegmentsRequest(request, segments);
     EXPECT_FALSE(resize_request.has_value());
+
+    commands::Request multi_request_proto;
+    multi_request_proto.mutable_decoder_experiment_params()
+        ->set_enable_multi_segment_candidate(true);
+    const ConversionRequest multi_request = ConversionRequestBuilder()
+                                                .SetRequest(multi_request_proto)
+                                                .SetKey("U+0020")
+                                                .Build();
+    EXPECT_FALSE(rewriter.Rewrite(multi_request, &segments));
+  }
+
+  {
+    // Segment 0 is FIXED_VALUE (flag = true): must not overwrite segment 0.
+    Segments segments;
+    InitSegments("U+0", "U+0", &segments);
+    AddSegment("02", "02", &segments);
+    AddSegment("0", "0", &segments);
+    segments.mutable_conversion_segment(0)->set_segment_type(
+        Segment::FIXED_VALUE);
+    commands::Request request_proto;
+    request_proto.mutable_decoder_experiment_params()
+        ->set_enable_multi_segment_candidate(true);
+    const ConversionRequest request = ConversionRequestBuilder()
+                                          .SetRequest(request_proto)
+                                          .SetKey("U+0020")
+                                          .Build();
+    EXPECT_FALSE(rewriter.Rewrite(request, &segments));
   }
 
   {
@@ -354,7 +382,8 @@ TEST_F(UnicodeRewriterTest, MultipleSegment) {
 TEST_F(UnicodeRewriterTest, RewriteToUnicodeCharFormat) {
   UnicodeRewriter rewriter;
   {  // Typical case
-    composer::Composer composer(default_request(), default_config());
+    composer::Composer composer(composer::Table::GetSharedDefaultTable(),
+                                default_request(), default_config());
     composer.set_source_text("A");
     const ConversionRequest request =
         ConversionRequestBuilder().SetComposer(composer).Build();
@@ -367,7 +396,8 @@ TEST_F(UnicodeRewriterTest, RewriteToUnicodeCharFormat) {
   }
 
   {  // If source_text is not set, this rewrite is not triggered.
-    composer::Composer composer(default_request(), default_config());
+    composer::Composer composer(composer::Table::GetSharedDefaultTable(),
+                                default_request(), default_config());
     const ConversionRequest request =
         ConversionRequestBuilder().SetComposer(composer).Build();
 
@@ -380,7 +410,8 @@ TEST_F(UnicodeRewriterTest, RewriteToUnicodeCharFormat) {
 
   {  // If source_text is not a single character, this rewrite is not
      // triggered.
-    composer::Composer composer(default_request(), default_config());
+    composer::Composer composer(composer::Table::GetSharedDefaultTable(),
+                                default_request(), default_config());
     composer.set_source_text("AB");
     const ConversionRequest request =
         ConversionRequestBuilder().SetComposer(composer).Build();
@@ -392,7 +423,8 @@ TEST_F(UnicodeRewriterTest, RewriteToUnicodeCharFormat) {
   }
 
   {  // Multibyte character is also supported.
-    composer::Composer composer(default_request(), default_config());
+    composer::Composer composer(composer::Table::GetSharedDefaultTable(),
+                                default_request(), default_config());
     composer.set_source_text("愛");
     const ConversionRequest request =
         ConversionRequestBuilder().SetComposer(composer).Build();

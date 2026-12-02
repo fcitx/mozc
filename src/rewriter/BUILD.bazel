@@ -356,6 +356,7 @@ mozc_cc_library(
     hdrs = ["small_letter_rewriter.h"],
     deps = [
         ":rewriter_interface",
+        ":rewriter_util",
         "//base:util",
         "//converter:attribute",
         "//converter:segments",
@@ -780,6 +781,7 @@ mozc_cc_library(
     hdrs = ["calculator_rewriter.h"],
     deps = [
         ":rewriter_interface",
+        ":rewriter_util",
         "//base:japanese_util",
         "//base:util",
         "//converter:attribute",
@@ -824,6 +826,7 @@ mozc_cc_library(
     hdrs = ["unicode_rewriter.h"],
     deps = [
         ":rewriter_interface",
+        ":rewriter_util",
         "//base:util",
         "//composer",
         "//converter:attribute",
@@ -846,6 +849,7 @@ mozc_cc_test(
         ":rewriter_interface",
         ":unicode_rewriter",
         "//composer",
+        "//composer:table",
         "//converter:attribute",
         "//converter:segments",
         "//engine",
@@ -1625,7 +1629,6 @@ mozc_cc_library(
     srcs = ["gen_existence_data.cc"],
     hdrs = ["gen_existence_data.h"],
     deps = [
-        "//base:codegen_bytearray_stream",
         "//storage:existence_filter",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
@@ -1646,6 +1649,7 @@ mozc_cc_binary(
         "//base:init_mozc",
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
     ],
 )
 
@@ -1718,6 +1722,8 @@ mozc_cc_library(
     deps = [
         "//converter:attribute",
         "//converter:segments",
+        "//protocol:commands_cc_proto",
+        "//request:conversion_request",
     ],
 )
 
@@ -1728,6 +1734,8 @@ mozc_cc_test(
         ":rewriter_util",
         "//converter:attribute",
         "//converter:segments",
+        "//protocol:commands_cc_proto",
+        "//request:conversion_request",
         "//testing:gunit_main",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
