@@ -411,8 +411,6 @@ mozc_cc_test(
     tags = ["manual"],
     deps = [
         ":engine",
-        "//base:system_util",
-        "//base/file:temp_dir",
         "//data_manager",
         "//data_manager/oss:oss_data_manager",
         "//data_manager/testing:mock_data_manager",
@@ -475,8 +473,10 @@ mozc_cc_test(
     visibility = ["//converter:__subpackages__"],
     deps = [
         ":candidate_list",
+        ":engine",
         ":engine_converter",
         ":engine_converter_interface",
+        ":mock_data_engine_factory",
         "//base:port",
         "//base:util",
         "//composer",
