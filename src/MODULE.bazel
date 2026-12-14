@@ -242,6 +242,10 @@ new_local_repository(
 # Fcitx 5
 pkg_config_repository(
     name = "fcitx5",
+    exec_os = [
+        "linux",
+        "netbsd",
+    ],
     packages = [
         "Fcitx5Core",
         "Fcitx5Module",
