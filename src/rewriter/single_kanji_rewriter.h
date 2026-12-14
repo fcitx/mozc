@@ -51,7 +51,9 @@ class SingleKanjiRewriter : public RewriterInterface {
       const dictionary::SingleKanjiDictionary& single_kanji_dictionary);
   ~SingleKanjiRewriter() override;
 
-  int capability(const ConversionRequest& request) const override;
+  int capability(const ConversionRequest& request) const override {
+    return MixedConversionCapability(request);
+  }
 
   bool Rewrite(const ConversionRequest& request,
                Segments* segments) const override;
@@ -61,9 +63,6 @@ class SingleKanjiRewriter : public RewriterInterface {
   bool InsertCandidate(bool is_single_segment, uint16_t single_kanji_id,
                        absl::Span<const std::string> kanji_list,
                        Segment* segment) const;
-  void FillCandidate(absl::string_view key, absl::string_view value, int cost,
-                     uint16_t single_kanji_id,
-                     converter::Candidate* cand) const;
 
   const dictionary::PosMatcher& pos_matcher_;
   const dictionary::SingleKanjiDictionary& single_kanji_dictionary_;
