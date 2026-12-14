@@ -1,12 +1,12 @@
-#!/bin/bash
+#!/bin/sh
 
 PREFIX="${PREFIX:-/usr}"
 
 for pofile in unix/fcitx5/po/*.po
 do
     filename=`basename $pofile`
-    lang=${filename/.po/}
-    mofile=${pofile/.po/.mo}
+    lang=${filename%.po}
+    mofile=${pofile%.po}.mo
     msgfmt $pofile -o $mofile
     install -d "${PREFIX}/share/locale/$lang/LC_MESSAGES"
     install -m 644 "$mofile" "${PREFIX}/share/locale/$lang/LC_MESSAGES/fcitx5-mozc.mo"
