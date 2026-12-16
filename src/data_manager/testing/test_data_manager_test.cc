@@ -27,26 +27,35 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#ifndef MOZC_DATA_MANAGER_TESTING_MOCK_DATA_MANAGER_H_
-#define MOZC_DATA_MANAGER_TESTING_MOCK_DATA_MANAGER_H_
+#include "data_manager/testing/test_data_manager.h"
 
-#include "absl/strings/string_view.h"
-#include "data_manager/data_manager.h"
-#include "testing/gmock.h"
+#include "data_manager/data_manager_test_base.h"
+#include "testing/gunit.h"
+#include "testing/mozctest.h"
 
 namespace mozc {
 namespace testing {
+namespace {
 
-class MockDataManager : public DataManager {
- public:
-  MockDataManager();
-  MockDataManager(const MockDataManager&) = delete;
-  MockDataManager& operator=(const MockDataManager&) = delete;
+#include "data_manager/testing/segmenter_inl.inc"
 
-  MOCK_METHOD(absl::string_view, GetDataVersion, (), (const, override));
+}  // namespace
+
+class TestDataManagerTest : public DataManagerTestBase {
+ protected:
+  TestDataManagerTest()
+      : DataManagerTestBase(
+            new TestDataManager, kLSize, kRSize, IsBoundaryInternal,
+            mozc::testing::GetSourceFileOrDie(
+                {"data", "test", "dictionary", "connection_single_column.txt"}),
+            1,
+            mozc::testing::GetSourceFilesInDirOrDie(
+                {"data", "test", "dictionary"}, {"dictionary.txt"}),
+            mozc::testing::GetSourceFilesInDirOrDie(
+                {"data", "test", "dictionary"}, {"suggestion_filter.txt"})) {}
 };
+
+TEST_F(TestDataManagerTest, AllTests) { RunAllTests(); }
 
 }  // namespace testing
 }  // namespace mozc
-
-#endif  // MOZC_DATA_MANAGER_TESTING_MOCK_DATA_MANAGER_H_

@@ -44,9 +44,9 @@
 #include "composer/key_parser.h"
 #include "composer/table.h"
 #include "config/config_handler.h"
-#include "data_manager/testing/mock_data_manager.h"
+#include "data_manager/testing/test_data_manager.h"
 #include "engine/engine.h"
-#include "engine/mock_data_engine_factory.h"
+#include "engine/test_data_engine_factory.h"
 #include "protocol/candidate_window.pb.h"
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
@@ -54,6 +54,7 @@
 #include "session/ime_context.h"
 #include "session/session.h"
 #include "session/session_handler.h"
+#include "testing/gmock.h"
 #include "testing/gunit.h"
 #include "testing/mozctest.h"
 
@@ -92,7 +93,8 @@ class SessionRegressionTest : public testing::TestWithTempUserProfile {
 
     // Note: engine must be created after setting all the flags, as it
     // internally depends on global flags, e.g., for creation of rewriters.
-    std::unique_ptr<Engine> engine = MockDataEngineFactory::Create().value();
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Engine> engine,
+                         TestDataEngineFactory::Create());
 
     // Clear previous data just in case. It should work without this clear,
     // however the reality is Windows environment has a flacky test issue.
@@ -163,7 +165,7 @@ class SessionRegressionTest : public testing::TestWithTempUserProfile {
     session_->SetTable(table);
   }
 
-  const testing::MockDataManager data_manager_;
+  const testing::TestDataManager data_manager_;
   absl::FlagSaver flag_saver_;
   std::unique_ptr<SessionHandler> handler_;
   std::unique_ptr<session::Session> session_;
@@ -626,6 +628,59 @@ TEST_F(SessionRegressionTest,
   EXPECT_TRUE(command.output().has_result());
   EXPECT_EQ(command.output().result().value(), "2");
   EXPECT_FALSE(command.output().has_preedit());
+}
+
+TEST_F(SessionRegressionTest, SuppressedSuggestionAfterZeroQuerySuggestion) {
+  commands::Request request;
+  request_test_util::FillMobileRequest(&request);
+  session_->SetRequest(request);
+
+  InitSessionToPrecomposition(session_.get());
+
+  commands::Command command;
+  // 1. Insert "あ" and submit so that zero-query suggestions may become active.
+  {
+    command.Clear();
+    command.mutable_input()->set_type(commands::Input::SEND_KEY);
+    commands::KeyEvent* key = command.mutable_input()->mutable_key();
+    key->set_key_string("あ");
+    key->set_input_style(commands::KeyEvent::AS_IS);
+    key->set_mode(commands::HIRAGANA);
+    ASSERT_TRUE(session_->SendKey(&command));
+  }
+  {
+    command.Clear();
+    command.mutable_input()->set_type(commands::Input::SEND_COMMAND);
+    command.mutable_input()->mutable_command()->set_type(
+        commands::SessionCommand::SUBMIT);
+    ASSERT_TRUE(session_->SendCommand(&command));
+  }
+
+  // 2. Start a new composition with preceding_text mismatch and
+  // suppress_suggestion = true.
+  {
+    command.Clear();
+    command.mutable_input()->set_type(commands::Input::SEND_KEY);
+    commands::KeyEvent* key = command.mutable_input()->mutable_key();
+    key->set_key_string("t");
+    key->set_input_style(commands::KeyEvent::AS_IS);
+    key->set_mode(commands::HALF_ASCII);
+    commands::Context* context = command.mutable_input()->mutable_context();
+    context->set_preceding_text("ab ");
+    context->set_suppress_suggestion(true);
+    ASSERT_TRUE(session_->SendKey(&command));
+    EXPECT_EQ(GetComposition(command), "t");
+    EXPECT_FALSE(command.output().has_candidate_window());
+  }
+
+  // 3. Send an unassigned key combination that triggers Session::DoNothing ->
+  // Output -> EngineConverter::FillOutput.
+  {
+    ASSERT_TRUE(SendKey("Ctrl Alt 7", &command));
+    EXPECT_EQ(GetComposition(command), "t");
+    EXPECT_FALSE(command.output().has_candidate_window());
+    EXPECT_FALSE(command.output().has_all_candidate_words());
+  }
 }
 
 }  // namespace mozc

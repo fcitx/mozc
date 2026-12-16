@@ -27,19 +27,22 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#include "engine/mock_data_engine_factory.h"
+#ifndef MOZC_DATA_MANAGER_TESTING_TEST_DATA_MANAGER_H_
+#define MOZC_DATA_MANAGER_TESTING_TEST_DATA_MANAGER_H_
 
-#include <memory>
-
-#include "absl/status/statusor.h"
-#include "data_manager/testing/mock_data_manager.h"
-#include "engine/engine.h"
+#include "data_manager/data_manager.h"
 
 namespace mozc {
+namespace testing {
 
-absl::StatusOr<std::unique_ptr<Engine>> MockDataEngineFactory::Create() {
-  return Engine::CreateEngine(
-      std::make_unique<mozc::testing::MockDataManager>());
-}
+class TestDataManager : public DataManager {
+ public:
+  TestDataManager();
+  TestDataManager(const TestDataManager&) = delete;
+  TestDataManager& operator=(const TestDataManager&) = delete;
+};
 
+}  // namespace testing
 }  // namespace mozc
+
+#endif  // MOZC_DATA_MANAGER_TESTING_TEST_DATA_MANAGER_H_

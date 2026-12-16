@@ -27,25 +27,34 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#ifndef MOZC_ENGINE_MOCK_DATA_ENGINE_FACTORY_H_
-#define MOZC_ENGINE_MOCK_DATA_ENGINE_FACTORY_H_
+#include "data_manager/testing/test_data_manager.h"
 
-#include <memory>
+#include <cstddef>
 
-#include "absl/status/statusor.h"
-#include "engine/engine.h"
+#include "absl/log/check.h"
+#include "base/embedded_file.h"
+#include "data_manager/data_manager.h"
 
 namespace mozc {
+namespace testing {
+namespace {
 
-// Provides the factory method that creates an instance of Engine that is
-// equipped with the data set for testing (i.e., mozc/data/test/dictionary).
-class MockDataEngineFactory {
- public:
-  // Creates an instance of Engine class. The caller is responsible for deleting
-  // the returned object.
-  static absl::StatusOr<std::unique_ptr<Engine>> Create();
-};
+// EmbeddedFile kMockMozcDataSet is defined in this header file.
+#include "data_manager/testing/mock_mozc_data.inc"
 
+#ifndef MOZC_DATASET_MAGIC_NUMBER_LENGTH
+#error "MOZC_DATASET_MAGIC_NUMBER_LENGTH is not defined by build system"
+#endif  // MOZC_DATASET_MAGIC_NUMBER_LENGTH
+
+constexpr size_t kMagicNumberLength = MOZC_DATASET_MAGIC_NUMBER_LENGTH;
+
+}  // namespace
+
+TestDataManager::TestDataManager() {
+  CHECK_OK(DataManager::InitFromArray(LoadEmbeddedFile(kMockMozcDataSet),
+                                      kMagicNumberLength))
+      << "Embedded mock_mozc_data.h is broken";
+}
+
+}  // namespace testing
 }  // namespace mozc
-
-#endif  // MOZC_ENGINE_MOCK_DATA_ENGINE_FACTORY_H_

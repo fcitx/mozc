@@ -1951,32 +1951,7 @@ void Session::CommitStringDirectly(absl::string_view key,
   Output(command);
 }
 
-namespace {
-bool SuppressSuggestion(const commands::Input& input) {
-  if (!input.has_context()) {
-    return false;
-  }
-  if (input.context().has_suppress_suggestion() &&
-      input.context().suppress_suggestion()) {
-    return true;
-  }
-  // If the target input field is in Chrome's Omnibox or Google
-  // search box, the suggest window is hidden.
-  for (size_t i = 0; i < input.context().experimental_features_size(); ++i) {
-    const std::string& feature = input.context().experimental_features(i);
-    if (feature == "chrome_omnibox" || feature == "google_search_box") {
-      return true;
-    }
-  }
-  return false;
-}
-}  // namespace
-
 bool Session::Suggest(const commands::Input& input) {
-  if (SuppressSuggestion(input)) {
-    return false;
-  }
-
   // |request_suggestion| is not supposed to always ensure suppressing
   // suggestion since this field is used for performance improvement
   // by skipping interim suggestions.  However, the implementation of
@@ -2321,12 +2296,30 @@ bool Session::ToggleAlphanumericMode(commands::Command* command) {
 }
 
 bool Session::DeleteCandidateFromHistory(commands::Command* command) {
+  // Candidates can be displayed in PRECOMPOSITION (zero-query suggestions),
+  // COMPOSITION (suggestions while typing), and CONVERSION.
+  if (!(context_->state() &
+        (ImeContext::PRECOMPOSITION | ImeContext::COMPOSITION |
+         ImeContext::CONVERSION))) {
+    return DoNothing(command);
+  }
   std::optional<int> id = std::nullopt;
   if (command->input().has_command() && command->input().command().has_id()) {
     id = command->input().command().id();
   }
   if (!context_->mutable_converter()->DeleteCandidateFromHistory(id)) {
     return DoNothing(command);
+  }
+  if (context_->state() == ImeContext::PRECOMPOSITION) {
+    // Keep PRECOMPOSITION for zero-query suggestions instead of calling
+    // ConvertCancel(), which transitions to COMPOSITION.
+    command->mutable_output()->set_consumed(true);
+    if (context_->converter().IsActive()) {
+      context_->mutable_converter()->Cancel();
+    }
+    Suggest(command->input());
+    Output(command);
+    return true;
   }
   return ConvertCancel(command);
 }
@@ -2673,10 +2666,16 @@ bool Session::ConvertPrevPage(commands::Command* command) {
 }
 
 bool Session::ConvertCancel(commands::Command* command) {
+  if (!(context_->state() &
+        (ImeContext::COMPOSITION | ImeContext::CONVERSION))) {
+    return DoNothing(command);
+  }
   command->mutable_output()->set_consumed(true);
 
   SetSessionState(ImeContext::COMPOSITION, context_.get());
-  context_->mutable_converter()->Cancel();
+  if (context_->converter().IsActive()) {
+    context_->mutable_converter()->Cancel();
+  }
   if (Suggest(command->input())) {
     Output(command);
   } else {

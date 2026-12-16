@@ -27,35 +27,19 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-#include "data_manager/testing/mock_data_manager.h"
+#include "engine/test_data_engine_factory.h"
 
-#include "data_manager/data_manager_test_base.h"
-#include "testing/gunit.h"
-#include "testing/mozctest.h"
+#include <memory>
+
+#include "absl/status/statusor.h"
+#include "data_manager/testing/test_data_manager.h"
+#include "engine/engine.h"
 
 namespace mozc {
-namespace testing {
-namespace {
 
-#include "data_manager/testing/segmenter_inl.inc"
+absl::StatusOr<std::unique_ptr<Engine>> TestDataEngineFactory::Create() {
+  return Engine::CreateEngine(
+      std::make_unique<mozc::testing::TestDataManager>());
+}
 
-}  // namespace
-
-class MockDataManagerTest : public DataManagerTestBase {
- protected:
-  MockDataManagerTest()
-      : DataManagerTestBase(
-            new MockDataManager, kLSize, kRSize, IsBoundaryInternal,
-            mozc::testing::GetSourceFileOrDie(
-                {"data", "test", "dictionary", "connection_single_column.txt"}),
-            1,
-            mozc::testing::GetSourceFilesInDirOrDie(
-                {"data", "test", "dictionary"}, {"dictionary.txt"}),
-            mozc::testing::GetSourceFilesInDirOrDie(
-                {"data", "test", "dictionary"}, {"suggestion_filter.txt"})) {}
-};
-
-TEST_F(MockDataManagerTest, AllTests) { RunAllTests(); }
-
-}  // namespace testing
 }  // namespace mozc
