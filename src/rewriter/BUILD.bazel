@@ -270,7 +270,6 @@ mozc_cc_test(
         "//base:util",
         "//composer",
         "//composer:table",
-        "//converter:converter_mock",
         "//converter:segments",
         "//converter:segments_matchers",
         "//dictionary:dictionary_interface",
@@ -1607,6 +1606,7 @@ mozc_cc_library(
     srcs = ["collocation_util.cc"],
     hdrs = ["collocation_util.h"],
     deps = [
+        "//base:number_util",
         "//base:util",
         "//base/strings:unicode",
         "@com_google_absl//absl/strings",
@@ -1677,6 +1677,7 @@ mozc_cc_library(
     ],
     hdrs = ["number_compound_util.h"],
     deps = [
+        "//base:number_util",
         "//base:util",
         "//base/container:serialized_string_array",
         "//converter:segments",

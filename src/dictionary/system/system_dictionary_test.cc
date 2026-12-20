@@ -30,19 +30,23 @@
 #include "dictionary/system/system_dictionary.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/btree_set.h"
 #include "absl/flags/declare.h"
 #include "absl/flags/flag.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -54,7 +58,10 @@
 #include "dictionary/dictionary_mock.h"
 #include "dictionary/dictionary_test_util.h"
 #include "dictionary/dictionary_token.h"
+#include "dictionary/file/codec.h"
+#include "dictionary/file/section.h"
 #include "dictionary/pos_matcher.h"
+#include "dictionary/system/codec.h"
 #include "dictionary/system/system_dictionary_builder.h"
 #include "dictionary/text_dictionary_loader.h"
 #include "protocol/commands.pb.h"
@@ -938,6 +945,206 @@ TEST_F(SystemDictionaryTest, ShouldNotUseSmallCostEncodingForHeteronyms) {
     EXPECT_TRUE(callback.found())
         << "Token " << i << " was not found: " << PrintToken(*source_tokens[i]);
   }
+}
+
+TEST_F(SystemDictionaryTest,
+       LookupPrefixHandlesNonNullTerminatedViewAndOverlongKeys) {
+  constexpr size_t kMaxTrieDepth = 256;
+  std::string max_depth_key;
+  for (size_t i = 0; i < kMaxTrieDepth; ++i) {
+    max_depth_key.append("あ");
+  }
+  std::string over_depth_key = max_depth_key;
+  for (size_t i = 0; i < 44; ++i) {
+    over_depth_key.append("あ");
+  }
+
+  Token short_token = {"かっこ", "カッコ", 100, 1, 1, Token::NONE};
+  Token trailing_token = {"かっこう", "カッコウ", 100, 1, 1, Token::NONE};
+  Token max_depth_token = {max_depth_key, "MaxDepth", 100, 1, 1, Token::NONE};
+
+  std::vector<Token*> source_tokens = {&short_token, &trailing_token,
+                                       &max_depth_token};
+  std::unique_ptr<SystemDictionary> system_dic =
+      BuildSystemDictionary(source_tokens, source_tokens.size());
+  ASSERT_TRUE(system_dic);
+
+  // Exact-sized heap buffer without a trailing NUL terminator catches any
+  // accidental strlen(key.data()) under ASan.
+  const absl::string_view kQuery = "かつこ";
+  const std::vector<char> non_null_terminated(kQuery.begin(), kQuery.end());
+  const absl::string_view non_null_view(non_null_terminated.data(),
+                                        non_null_terminated.size());
+  {
+    CheckTokenExistenceCallback exact_cb(&short_token);
+    const std::vector<char> exact_buf(short_token.key.begin(),
+                                      short_token.key.end());
+    system_dic->LookupPrefix(
+        absl::string_view(exact_buf.data(), exact_buf.size()), &exact_cb);
+    EXPECT_TRUE(exact_cb.found());
+
+    CheckTokenExistenceCallback expanded_cb(&short_token);
+    expanded_cb.SetKanaModifierInsensitiveConversion(true);
+    system_dic->LookupPrefix(non_null_view, &expanded_cb);
+    EXPECT_TRUE(expanded_cb.found());
+  }
+
+  // Non-NUL-terminated prefix slice with trailing characters must not match
+  // tokens beyond the slice length.
+  {
+    const absl::string_view prefix_slice =
+        absl::string_view(trailing_token.key).substr(0, short_token.key.size());
+    CheckTokenExistenceCallback trailing_cb(&trailing_token);
+    system_dic->LookupPrefix(prefix_slice, &trailing_cb);
+    EXPECT_FALSE(trailing_cb.found());
+
+    CheckTokenExistenceCallback expanded_trailing_cb(&trailing_token);
+    expanded_trailing_cb.SetKanaModifierInsensitiveConversion(true);
+    system_dic->LookupPrefix(prefix_slice, &expanded_trailing_cb);
+    EXPECT_FALSE(expanded_trailing_cb.found());
+  }
+
+  // Overlong query inputs (> LoudsTrie::kMaxDepth encoded bytes) must still
+  // match prefixes up to kMaxDepth without overflowing actual_key_buffer during
+  // kana-modifier-insensitive prefix lookup.
+  {
+    CheckTokenExistenceCallback normal_max_cb(&max_depth_token);
+    system_dic->LookupPrefix(over_depth_key, &normal_max_cb);
+    EXPECT_TRUE(normal_max_cb.found());
+
+    CheckTokenExistenceCallback expanded_max_cb(&max_depth_token);
+    expanded_max_cb.SetKanaModifierInsensitiveConversion(true);
+    system_dic->LookupPrefix(over_depth_key, &expanded_max_cb);
+    EXPECT_TRUE(expanded_max_cb.found());
+  }
+}
+
+TEST_F(SystemDictionaryTest, ReverseLookupIndexIgnoresOutOfBoundsValueIds) {
+  Token t0 = {"あ", "亜", 500, 1, 1, Token::NONE};
+  Token t1 = {"い", "伊", 600, 2, 2, Token::NONE};
+  std::vector<Token*> source_tokens = {&t0, &t1};
+  BuildAndWriteSystemDictionary(source_tokens, source_tokens.size(), dic_fn_);
+
+  absl::StatusOr<std::string> raw_file = FileUtil::GetContents(dic_fn_);
+  ASSERT_OK(raw_file);
+
+  // Corrupt the 2-byte crammed value ID right before the 0xff token-array
+  // terminator so the second token claims a huge out-of-bounds value ID.
+  const size_t term_pos = raw_file->rfind('\xff');
+  ASSERT_NE(term_pos, std::string::npos);
+  ASSERT_GE(term_pos, 3u);
+  (*raw_file)[term_pos - 2] = '\xff';
+  (*raw_file)[term_pos - 1] = '\xff';
+
+  std::vector<uint32_t> aligned_words((raw_file->size() + 3) / 4, 0);
+  std::copy_n(raw_file->data(), raw_file->size(),
+              reinterpret_cast<char*>(aligned_words.data()));
+
+#ifdef NDEBUG
+  absl::StatusOr<std::unique_ptr<SystemDictionary>> dic =
+      SystemDictionary::Builder(
+          reinterpret_cast<const char*>(aligned_words.data()),
+          static_cast<int>(raw_file->size()))
+          .SetOptions(SystemDictionary::ENABLE_REVERSE_LOOKUP_INDEX)
+          .Build();
+  ASSERT_OK(dic);
+
+  CollectTokenCallback valid_cb;
+  (*dic)->LookupReverse("亜", &valid_cb);
+  EXPECT_FALSE(valid_cb.tokens().empty());
+
+  CollectTokenCallback corrupted_cb;
+  (*dic)->LookupReverse("伊", &corrupted_cb);
+  EXPECT_TRUE(corrupted_cb.tokens().empty());
+#elif defined(EXPECT_DEATH)
+  EXPECT_DEATH(
+      {
+        absl::StatusOr<std::unique_ptr<SystemDictionary>> dic =
+            SystemDictionary::Builder(
+                reinterpret_cast<const char*>(aligned_words.data()),
+                static_cast<int>(raw_file->size()))
+                .SetOptions(SystemDictionary::ENABLE_REVERSE_LOOKUP_INDEX)
+                .Build();
+        (void)dic;
+      },
+      "");
+#endif  // NDEBUG
+}
+
+TEST_F(SystemDictionaryTest, TokenScanIteratorHandlesTruncatedPaddedBlob) {
+  absl::SetFlag(&FLAGS_min_key_length_to_use_small_cost_encoding, 6);
+  Token t0 = {"あ", "亜", 500, 1, 1, Token::NONE};
+  // Long hiragana key (>= min_key_length_to_use_small_cost_encoding) with
+  // small cost (>= 0x100) and frequent POS encodes into a 3-byte token blob
+  // padded to kMinTokenArrayBlobSize (4 bytes) in the token array.
+  Token t1 = {"いいいいいい", "いいいいいい", 512, 1, 1, Token::NONE};
+  std::vector<Token*> source_tokens = {&t0, &t1};
+  BuildAndWriteSystemDictionary(source_tokens, source_tokens.size(), dic_fn_);
+
+  absl::StatusOr<std::string> raw_file = FileUtil::GetContents(dic_fn_);
+  ASSERT_OK(raw_file);
+
+  std::vector<uint32_t> raw_aligned((raw_file->size() + 3) / 4, 0);
+  absl::c_copy(*raw_file, reinterpret_cast<char*>(raw_aligned.data()));
+
+  DictionaryFileCodec file_codec;
+  std::vector<DictionaryFileSection> sections;
+  ASSERT_OK(file_codec.ReadSections(
+      absl::string_view(reinterpret_cast<const char*>(raw_aligned.data()),
+                        raw_file->size()),
+      &sections));
+
+  const SystemDictionaryCodec sys_codec;
+  const std::string tokens_section_name =
+      file_codec.GetSectionName(sys_codec.GetSectionNameForTokens());
+  bool found_tokens_section = false;
+  for (DictionaryFileSection& section : sections) {
+    if (section.name == tokens_section_name) {
+      // Strip the 4-byte padded termination entry ([0xff, 0, 0, 0]) and the
+      // 1-byte padding after t1's 3-byte token blob so tokens_data_ ends
+      // immediately after byte 3 of t1 (smaller than kMinTokenArrayBlobSize).
+      ASSERT_GE(section.image.size(), 5u);
+      ASSERT_EQ(static_cast<uint8_t>(section.image[section.image.size() - 4]),
+                sys_codec.GetTokensTerminationFlag());
+      section.image = section.image.substr(0, section.image.size() - 5);
+      found_tokens_section = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(found_tokens_section);
+
+  std::ostringstream oss;
+  file_codec.WriteSections(sections, &oss);
+  const std::string truncated_file = oss.str();
+
+  std::vector<uint32_t> aligned_words((truncated_file.size() + 3) / 4, 0);
+  absl::c_copy(truncated_file, reinterpret_cast<char*>(aligned_words.data()));
+
+#ifdef NDEBUG
+  absl::StatusOr<std::unique_ptr<SystemDictionary>> dic =
+      SystemDictionary::Builder(
+          reinterpret_cast<const char*>(aligned_words.data()),
+          static_cast<int>(truncated_file.size()))
+          .SetOptions(SystemDictionary::ENABLE_REVERSE_LOOKUP_INDEX)
+          .Build();
+  ASSERT_OK(dic);
+
+  CollectTokenCallback valid_cb;
+  (*dic)->LookupReverse("亜", &valid_cb);
+  EXPECT_FALSE(valid_cb.tokens().empty());
+#elif defined(EXPECT_DEATH)
+  EXPECT_DEATH(
+      {
+        absl::StatusOr<std::unique_ptr<SystemDictionary>> dic =
+            SystemDictionary::Builder(
+                reinterpret_cast<const char*>(aligned_words.data()),
+                static_cast<int>(truncated_file.size()))
+                .SetOptions(SystemDictionary::ENABLE_REVERSE_LOOKUP_INDEX)
+                .Build();
+        (void)dic;
+      },
+      "Token blob padding exceeds bounds");
+#endif  // NDEBUG
 }
 
 }  // namespace

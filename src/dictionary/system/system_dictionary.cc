@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -156,6 +157,11 @@ void BuildHiraganaExpansionTable(const SystemDictionaryCodec& codec,
 
 inline absl::Span<const uint8_t> GetTokenArraySpan(
     const BitVectorBasedArray& token_array, int key_id) {
+  // Guard against invalid negative key IDs from malformed trie lookups.
+  if (key_id < 0) {
+    DLOG(FATAL) << "Negative key_id in GetTokenArraySpan: " << key_id;
+    return {};
+  }
   return token_array.GetSpan(static_cast<size_t>(key_id));
 }
 
@@ -205,6 +211,10 @@ class TokenScanIterator {
 
   void Next() {
     DCHECK_NE(state_, DONE);
+    // Fail-closed guard for release builds if a caller advances past DONE.
+    if (state_ == DONE) {
+      return;
+    }
     NextInternal();
   }
 
@@ -215,7 +225,16 @@ class TokenScanIterator {
   };
 
   void NextInternal() {
-    if (tokens_data_[offset_] == termination_flag_) {
+    // Guard against malformed token streams missing the termination flag.
+    if (offset_ >= tokens_data_.size()) {
+      DLOG(FATAL) << "TokenScanIterator reached end without termination flag: "
+                  << "offset=" << offset_ << " size=" << tokens_data_.size();
+      state_ = DONE;
+      return;
+    }
+    const uint8_t* ptr = tokens_data_.data();
+    // Normal end-of-table sentinel (0xff).
+    if (ptr[offset_] == termination_flag_) {
       state_ = DONE;
       return;
     }
@@ -223,16 +242,39 @@ class TokenScanIterator {
     result_.value_id = -1;
     result_.index = index_;
     result_.tokens_offset = tokens_offset_;
-    const bool is_last_token = !(codec_.ReadTokenForReverseLookup(
-        tokens_data_.subspan(offset_), result_.value_id, read_bytes));
-    if (is_last_token) {
+    const bool has_more = codec_.ReadTokenForReverseLookup(
+        absl::MakeConstSpan(ptr + offset_, tokens_data_.size() - offset_),
+        result_.value_id, read_bytes);
+    // Stop if ReadTokenForReverseLookup failed on malformed data (already
+    // logged by ReadTokenForReverseLookup).
+    if (read_bytes == 0) {
+      state_ = DONE;
+      return;
+    }
+    DCHECK_LE(read_bytes, tokens_data_.size() - offset_);
+    if (!has_more) {
       size_t tokens_size = offset_ + read_bytes - tokens_offset_;
       if (tokens_size < kMinTokenArrayBlobSize) {
         tokens_size = kMinTokenArrayBlobSize;
       }
-      tokens_offset_ += static_cast<uint32_t>(tokens_size);
-      ++index_;
-      offset_ = tokens_offset_;
+      // Guard against malformed token streams where padding to
+      // kMinTokenArrayBlobSize would exceed the remaining token payload or
+      // overflow Result fields. In release builds, clamp offset_ to the end so
+      // the token already decoded into result_ is still yielded on this
+      // iteration and the next Next() terminates cleanly at offset_ >= size().
+      if (tokens_size > tokens_data_.size() - tokens_offset_ ||
+          tokens_size > std::numeric_limits<uint32_t>::max() - tokens_offset_ ||
+          index_ == std::numeric_limits<int>::max()) {
+        DLOG(FATAL) << "Token blob padding exceeds bounds or overflows fields: "
+                    << "tokens_offset=" << tokens_offset_
+                    << " tokens_size=" << tokens_size
+                    << " size=" << tokens_data_.size() << " index=" << index_;
+        offset_ = tokens_data_.size();
+      } else {
+        tokens_offset_ += static_cast<uint32_t>(tokens_size);
+        ++index_;
+        offset_ = tokens_offset_;
+      }
     } else {
       offset_ += read_bytes;
     }
@@ -255,6 +297,23 @@ struct ReverseLookupResult {
   // Id in key trie (-1 indicates an uninitialized slot).
   int id_in_key_trie;
 };
+
+// Returns true if `value_id` is a valid index into `value_trie_`
+// (`0 <= value_id < max_num_values`). `-1` is a normal sentinel for tokens
+// without a value_trie_ entry (hiragana/katakana/same-as-prev). Any other
+// out-of-range ID indicates malformed dictionary data and triggers DLOG(FATAL)
+// when `log_on_error` is true.
+inline bool IsValidReverseLookupValueId(int value_id, uint32_t max_num_values,
+                                        bool log_on_error) {
+  if (static_cast<uint32_t>(value_id) < max_num_values) {
+    return true;
+  }
+  if (log_on_error && value_id != -1) {
+    DLOG(FATAL) << "Out-of-bounds reverse lookup value_id: " << value_id
+                << " max_num_values=" << max_num_values;
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -279,16 +338,33 @@ class SystemDictionary::ReverseLookupIndex {
   ReverseLookupIndex(const ReverseLookupIndex&) = delete;
   ReverseLookupIndex& operator=(const ReverseLookupIndex&) = delete;
   ReverseLookupIndex(const SystemDictionaryCodec& codec,
-                     const BitVectorBasedArray& token_array) {
-    // Gets id size.
+                     const BitVectorBasedArray& token_array,
+                     int max_num_values) {
+    // Guard against an empty or malformed value_trie_.
+    if (max_num_values <= 0) {
+      if (max_num_values < 0) {
+        DLOG(FATAL) << "Negative value_trie num_keys: " << max_num_values;
+      }
+      index_size_ = 0;
+      return;
+    }
+    const uint32_t max_values = static_cast<uint32_t>(max_num_values);
+    // Gets id size, ignoring out-of-range value IDs from malformed tokens so
+    // allocation stays bounded by value_trie.num_keys().
     int value_id_max = -1;
     for (TokenScanIterator iter(codec, token_array); !iter.Done();
          iter.Next()) {
       const TokenScanIterator::Result& result = iter.Get();
-      value_id_max = std::max(value_id_max, result.value_id);
+      if (IsValidReverseLookupValueId(result.value_id, max_values,
+                                      /*log_on_error=*/true)) {
+        value_id_max = std::max(value_id_max, result.value_id);
+      }
     }
 
-    CHECK_GE(value_id_max, 0);
+    if (value_id_max < 0) {
+      index_size_ = 0;
+      return;
+    }
     index_size_ = static_cast<size_t>(value_id_max) + 1;
     index_ = std::make_unique<ReverseLookupResultArray[]>(index_size_);
 
@@ -296,7 +372,8 @@ class SystemDictionary::ReverseLookupIndex {
     for (TokenScanIterator iter(codec, token_array); !iter.Done();
          iter.Next()) {
       const TokenScanIterator::Result& result = iter.Get();
-      if (result.value_id != -1) {
+      if (IsValidReverseLookupValueId(result.value_id, max_values,
+                                      /*log_on_error=*/false)) {
         DCHECK_LT(static_cast<size_t>(result.value_id), index_size_);
         ++(index_[result.value_id].size);
       }
@@ -311,7 +388,8 @@ class SystemDictionary::ReverseLookupIndex {
     for (TokenScanIterator iter(codec, token_array); !iter.Done();
          iter.Next()) {
       const TokenScanIterator::Result& result = iter.Get();
-      if (result.value_id == -1) {
+      if (!IsValidReverseLookupValueId(result.value_id, max_values,
+                                       /*log_on_error=*/false)) {
         continue;
       }
 
@@ -339,6 +417,11 @@ class SystemDictionary::ReverseLookupIndex {
       const absl::btree_set<uint32_t>& id_set,
       absl::btree_multimap<uint32_t, ReverseLookupResult>& result_map) const {
     for (const uint32_t id : id_set) {
+      // Normal when trailing value_trie_ IDs are not referenced by any indexed
+      // token (or were skipped as malformed in release builds).
+      if (id >= index_size_) {
+        continue;
+      }
       const ReverseLookupResultArray& result_array = index_[id];
       for (size_t i = 0; i < result_array.size; ++i) {
         result_map.emplace(id, result_array.results[i]);
@@ -478,8 +561,8 @@ void SystemDictionary::InitReverseLookupIndex() {
   if (reverse_lookup_index_ != nullptr) {
     return;
   }
-  reverse_lookup_index_ =
-      std::make_unique<ReverseLookupIndex>(codec_, token_array_);
+  reverse_lookup_index_ = std::make_unique<ReverseLookupIndex>(
+      codec_, token_array_, value_trie_.num_keys());
 }
 
 bool SystemDictionary::HasKey(absl::string_view key) const {
@@ -882,6 +965,11 @@ SystemDictionary::LookupPrefixWithKeyExpansionImpl(
   if (key_pos == encoded_key.size()) {
     return Callback::TRAVERSE_CONTINUE;
   }
+  // Normal bound for overlong user queries exceeding LoudsTrie::kMaxDepth
+  // (actual_key_buffer has size LoudsTrie::kMaxDepth + 1).
+  if (key_pos >= LoudsTrie::kMaxDepth) {
+    return Callback::TRAVERSE_CONTINUE;
+  }
   const char current_char = encoded_key[key_pos];
   const ExpandedKey& chars = table.ExpandKey(current_char);
   for (key_trie_.MoveToFirstChild(&node); key_trie_.IsValidNode(node);
@@ -909,7 +997,7 @@ void SystemDictionary::LookupPrefix(absl::string_view key,
 
   if (!callback->IsKanaModifierInsensitiveConversion()) {
     RunCallbackOnEachPrefix(key_trie_, value_trie_, token_array_, codec_,
-                            frequent_pos_, key.data(), encoded_key, callback,
+                            frequent_pos_, key, encoded_key, callback,
                             // Select all tokens.
                             [](const TokenInfo& token_info) { return true; });
     return;
@@ -918,9 +1006,9 @@ void SystemDictionary::LookupPrefix(absl::string_view key,
   char actual_key_buffer[LoudsTrie::kMaxDepth + 1];
   std::string actual_prefix;
   actual_prefix.reserve(key.size() * 3);
-  LookupPrefixWithKeyExpansionImpl(
-      key.data(), encoded_key, hiragana_expansion_table_, callback,
-      LoudsTrie::Node(), 0, false, actual_key_buffer, &actual_prefix);
+  LookupPrefixWithKeyExpansionImpl(key, encoded_key, hiragana_expansion_table_,
+                                   callback, LoudsTrie::Node(), 0, false,
+                                   actual_key_buffer, &actual_prefix);
 }
 
 void SystemDictionary::LookupExact(absl::string_view key,
@@ -965,7 +1053,13 @@ inline void AddKeyIdsOfAllPrefixes(const LoudsTrie& trie, absl::string_view key,
                                    absl::btree_set<uint32_t>& key_ids) {
   trie.PrefixSearch(key, [&](absl::string_view key, size_t prefix_len,
                              const LoudsTrie& trie, LoudsTrie::Node node) {
-    key_ids.insert(static_cast<uint32_t>(trie.GetKeyIdOfTerminalNode(node)));
+    const int id = trie.GetKeyIdOfTerminalNode(node);
+    // Guard against malformed trie terminal nodes returning negative IDs.
+    if (id < 0) {
+      DLOG(FATAL) << "Negative key ID from terminal node: " << id;
+      return;
+    }
+    key_ids.insert(static_cast<uint32_t>(id));
   });
 }
 
@@ -1081,6 +1175,13 @@ void SystemDictionary::RegisterReverseLookupResults(
     for (auto result_itr = range.first; result_itr != range.second;
          ++result_itr) {
       const ReverseLookupResult& reverse_result = result_itr->second;
+      // Guard against malformed reverse lookup offsets beyond tokens_data.
+      if (reverse_result.tokens_offset >= tokens_data.size()) {
+        DLOG(FATAL) << "ReverseLookupResult tokens_offset out of bounds: "
+                    << "offset=" << reverse_result.tokens_offset
+                    << " size=" << tokens_data.size();
+        continue;
+      }
 
       const absl::string_view encoded_key =
           key_trie_.RestoreKeyString(reverse_result.id_in_key_trie, buffer);
